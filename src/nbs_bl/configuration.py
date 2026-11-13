@@ -5,6 +5,7 @@ from .beamline import GLOBAL_BEAMLINE, BeamlineModel
 from .queueserver import request_update, get_status, GLOBAL_USER_STATUS
 from .run_engine import create_run_engine
 from .hw import loadDevices
+from .utils import iterfy
 from abc import ABC, abstractmethod
 from os.path import join, exists
 from .publishers import publish_to_tiled, publish_to_kafka, publish_to_zmq
@@ -421,6 +422,56 @@ class SetupSpecialDevicesStep(InitializationStep):
         return context
 
 
+class SetupDetectorSetsStep(InitializationStep):
+    """Define the ``[detector_sets]`` of beamline.toml and activate ``default``"""
+
+    @property
+    def name(self) -> str:
+        return "Setup Detector Sets"
+
+    @property
+    def depends_on(self) -> list[type]:
+        return [LoadDevicesStep]
+
+    def execute(self, beamline: BeamlineModel, context: dict) -> dict:
+        setup_detector_sets(beamline, self.print_substep)
+        return context
+
+
+def setup_detector_sets(beamline, report=print):
+    """
+    Define each ``[detector_sets.NAME]`` table (``primary``, ``normalization``,
+    ``reference``, ``auxiliary``, ``inactive``) and activate the ``default`` set,
+    so every scan's ``plot_hints`` record which detector has which role.
+
+    A detector that is not loaded is left out of its set with a warning.
+    """
+    detectors = getattr(beamline, "detectors", None)
+    sets = (getattr(beamline, "config", None) or {}).get("detector_sets") or {}
+    if detectors is None or not sets:
+        return
+    for set_name, table in sets.items():
+        roles = {}
+        for role, keys in table.items():
+            present = []
+            for key in iterfy(keys):
+                if not key:
+                    continue
+                if key in detectors.devices:
+                    present.append(key)
+                else:
+                    report(f"Detector set {set_name}: {key} ({role}) is not a loaded detector; left out")
+            roles[role] = present
+        try:
+            detectors.add_set(set_name, **roles)
+        except ValueError as e:
+            report(f"Detector set {set_name}: {e}")
+    if "default" in detectors.detector_sets:
+        detectors.activate_set("default")
+        named = {k: r for k, r in detectors.roles.items()}
+        report(f"Activated detector set default: {named or 'no roles'}")
+
+
 class SetupBeamMapStep(InitializationStep):
     """Record the beam map endstation, publish BEAM_MAP and add beam helpers"""
 
@@ -619,6 +670,7 @@ class BeamlineInitializer:
             InitializeRunEngineStep(),
             LoadDevicesStep(),
             SetupSpecialDevicesStep(),
+            SetupDetectorSetsStep(),
             SetupBeamMapStep(),
             SetupDeviceInfoStep(),
             UserStartupHook(),

@@ -1,5 +1,6 @@
 from .queueserver import GLOBAL_USER_STATUS
 from .printing import boxed_text
+from .utils import iterfy
 from nbs_core.autoload import loadFromConfig as _loadFromConfig
 from nbs_core.autoload import instantiateOphyd, _find_deferred_devices, getMaxLoadPass
 
@@ -190,6 +191,26 @@ class HardwareGroup:
 
 
 class DetectorGroup(HardwareGroup):
+    """
+    The beamline's detectors: which are active, and the plot role of each.
+
+    A detector set names detectors by role, as in the ``[detector_sets]``
+    tables of beamline.toml::
+
+        [detector_sets.default]
+        primary = "sc"
+        normalization = "i0"
+        reference = "ref"
+
+    Activating a set activates its detectors and gives each its role, so the
+    ``plot_hints`` every scan records say which detector is the signal, which
+    the normalization and which the energy reference. Active detectors with
+    no role are ``auxiliary``.
+    """
+
+    ROLES = ("primary", "normalization", "reference", "auxiliary")
+    INACTIVE = "inactive"
+
     def __init__(self, name="detectors", use_redis=False):
         super().__init__(name=name, use_redis=use_redis)
         self.status = GLOBAL_USER_STATUS.request_status_dict(
@@ -201,6 +222,7 @@ class DetectorGroup(HardwareGroup):
         self.active = GLOBAL_USER_STATUS.request_status_list(
             f"{self.groupname.upper()}_ACTIVE", use_redis=False
         )
+        # set name -> {role: [keys]}, roles from ROLES or INACTIVE
         self.detector_sets = GLOBAL_USER_STATUS.request_status_dict(
             f"{self.groupname.upper()}_SETS", use_redis=use_redis
         )
@@ -221,8 +243,8 @@ class DetectorGroup(HardwareGroup):
         if activate:
             self.activate(key)
         if sets is not None:
-            for set_name in sets:
-                self.add_to_set(device, set_name)
+            for set_name in iterfy(sets):
+                self.add_to_set(key, set_name)
         if threshold is not None:
             self.thresholds[key] = threshold
 
@@ -232,6 +254,7 @@ class DetectorGroup(HardwareGroup):
         super().remove(device_or_key)
         self.status.pop(key, None)
         self.thresholds.pop(key, None)
+        self.roles.pop(key, None)
 
     def activate(self, device_or_key, role=None):
         key = self.get_key(device_or_key)
@@ -244,7 +267,7 @@ class DetectorGroup(HardwareGroup):
         if detector not in self.active:
             self.active.append(detector)
         if role is not None:
-            self.add_role(key, role)
+            self.set_role(key, role)
 
     def deactivate(self, device_or_key):
         key = self.get_key(device_or_key)
@@ -255,23 +278,88 @@ class DetectorGroup(HardwareGroup):
         if self.status[key] != "disabled":
             self.status[key] = "inactive"
 
+    def _check_role(self, role):
+        if role not in self.ROLES and role != self.INACTIVE:
+            raise ValueError(
+                f"Unknown detector role {role!r}; use one of {', '.join(self.ROLES + (self.INACTIVE,))}"
+            )
+
     def activate_set(self, set_name):
-        for key in self.detector_sets.get(set_name, []):
-            self.activate(key)
+        """
+        Activate a set's detectors in their roles, and deactivate its ``inactive`` ones.
+
+        Detectors outside the set keep their state; the roles of all others
+        are cleared, so only this set's detectors have a role other than
+        ``auxiliary``.
+        """
+        if set_name not in self.detector_sets:
+            raise KeyError(
+                f"No detector set {set_name!r}; have {', '.join(self.detector_sets) or 'none'}"
+            )
+        self.roles.clear()
+        for role, keys in self.detector_sets[set_name].items():
+            for key in keys:
+                if role == self.INACTIVE:
+                    self.deactivate(key)
+                else:
+                    self.activate(key, role=role)
 
     def deactivate_set(self, set_name):
-        for key in self.detector_sets.get(set_name, []):
-            self.deactivate(key)
+        for role, keys in self.detector_sets.get(set_name, {}).items():
+            for key in keys:
+                self.deactivate(key)
+                self.roles.pop(key, None)
 
-    def add_set(self, set_name, set_keys):
-        self.detector_sets[set_name] = set_keys
+    def add_set(self, set_name, set_keys=None, **roles):
+        """
+        Define a detector set.
+
+        Parameters
+        ----------
+        set_name : str
+            Name of the set.
+        set_keys : list of str, optional
+            Detectors with no particular role (``auxiliary``).
+        **roles : str or list of str
+            Detectors by role: ``primary``, ``normalization``, ``reference``,
+            ``auxiliary`` or ``inactive``. Empty names are skipped.
+        """
+        det_set = {}
+        if set_keys:
+            roles = {**roles, "auxiliary": list(iterfy(roles.get("auxiliary") or [])) + list(set_keys)}
+        for role, keys in roles.items():
+            self._check_role(role)
+            keys = [self.get_key(k) for k in iterfy(keys) if k]
+            if keys:
+                det_set[role] = keys
+        self.detector_sets[set_name] = det_set
+
+    def add_to_set(self, device_or_key, set_name, role="auxiliary"):
+        """Add one detector to a set (made if new) in a role."""
+        self._check_role(role)
+        key = self.get_key(device_or_key)
+        det_set = dict(self.detector_sets.get(set_name, {}))
+        for other in det_set:
+            det_set[other] = [k for k in det_set[other] if k != key]
+        det_set[role] = det_set.get(role, []) + [key]
+        self.detector_sets[set_name] = {r: k for r, k in det_set.items() if k}
 
     def set_role(self, key, role):
+        """Give an active detector a plot role; ``auxiliary`` or None clears it."""
+        key = self.get_key(key)
+        if role in (None, "auxiliary"):
+            self.roles.pop(key, None)
+            return
+        self._check_role(role)
         self.roles[key] = role
 
     def save_active_as_set(self, set_name):
-        set_keys = [self.get_key(device) for device in self.active]
-        self.add_set(set_name, set_keys)
+        """Save the active detectors, in their current roles, as a set."""
+        det_set = {}
+        for device in self.active:
+            key = self.get_key(device)
+            det_set.setdefault(self.roles.get(key, "auxiliary"), []).append(key)
+        self.detector_sets[set_name] = det_set
 
     def enable(self, device_or_key, activate=True):
         key = self.get_key(device_or_key)
