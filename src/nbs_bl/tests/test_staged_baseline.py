@@ -1,3 +1,5 @@
+import logging
+import threading
 import time
 
 import bluesky.plan_stubs as bps
@@ -12,8 +14,19 @@ from ophyd.sim import det
 from nbs_bl.staged_baseline import StagedBaseline, set_exposure_for_baseline
 
 
+class FlakySignal(Signal):
+    """A Signal whose set() raises for the values in `fail_values`."""
+
+    fail_values = ()
+
+    def set(self, value, **kwargs):
+        if value in self.fail_values:
+            raise RuntimeError(f"cannot set {value}")
+        return super().set(value, **kwargs)
+
+
 class _Cam(Device):
-    acquire_time = Cpt(Signal, value=1.0, kind="config")
+    acquire_time = Cpt(FlakySignal, value=1.0, kind="config")
 
 
 class FakeCam(Device):
@@ -27,7 +40,8 @@ class FakeCam(Device):
         self.stage_count = 0
         self.unstage_count = 0
         self.trigger_count = 0
-        self.trigger_modes = []  # per-trigger: "ok", "raise", "hang"
+        # per-trigger: "ok", "raise", "hang", "fail_late" (fails after 0.5 s)
+        self.trigger_modes = []
         self.trigger_exposures = []
         self.stage_error = None
         self.is_connected = True
@@ -55,6 +69,10 @@ class FakeCam(Device):
         status = DeviceStatus(self)
         if mode == "ok":
             status.set_finished()
+        elif mode == "fail_late":
+            threading.Timer(
+                0.5, status.set_exception, [RuntimeError("late failure")]
+            ).start()
         return status
 
 
@@ -168,7 +186,7 @@ def test_trigger_timeout_drops_device(RE, cam):
     assert time.monotonic() - t0 < 5
     assert r["stop"]["exit_status"] == "success"
     events = r["events"]["staged_baseline"]
-    assert "cam: trigger" in events[0]["data"]["staged_baseline_status"]
+    assert "cam: trigger timeout" in events[0]["data"]["staged_baseline_status"]
     assert "cam_image" not in events[0]["data"]
     assert cam.trigger_count == 1  # dropped: not triggered again at the end
     assert cam.unstage_count == 1
@@ -221,12 +239,70 @@ def test_exposure_restored(RE, cam):
     assert cam.cam.acquire_time.get() == 1.0
 
 
-def test_set_exposure_for_baseline():
+def test_set_exposure_for_baseline(RE):
     c = FakeCam(name="c")
-    saved = set_exposure_for_baseline(c, 0.1)
-    assert saved == [(c.cam.acquire_time, 1.0)]
+    results = []
+
+    def plan():
+        results.append((yield from set_exposure_for_baseline(c, 0.1)))
+        results.append((yield from set_exposure_for_baseline(det, 0.1)))
+
+    RE(plan())
+    assert results == [[(c.cam.acquire_time, 1.0)], []]
     assert c.cam.acquire_time.get() == 0.1
-    assert set_exposure_for_baseline(det, 0.1) == []
+
+
+def test_late_trigger_failure_does_not_stop_run(RE, cam):
+    cam.trigger_modes = ["fail_late"]
+
+    @bpp.run_decorator()
+    def plan():
+        yield from bps.trigger_and_read([det])
+        yield from bps.sleep(1.0)  # the late failure lands here
+        yield from bps.trigger_and_read([det])
+
+    (r,) = run(RE, plan(), StagedBaseline([cam], timeout_margin=0.2))
+    assert r["stop"]["exit_status"] == "success"
+    events = r["events"]["staged_baseline"]
+    assert "cam: trigger timeout" in events[0]["data"]["staged_baseline_status"]
+    assert "cam_image" not in events[0]["data"]
+    assert cam.unstage_count == 1
+
+
+def test_trigger_raise_recorded(RE, cam):
+    cam.trigger_modes = ["raise"]
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam]))
+    assert r["stop"]["exit_status"] == "success"
+    status = r["events"]["staged_baseline"][0]["data"]["staged_baseline_status"]
+    assert status == "cam: trigger failed: RuntimeError: camera fell over"
+
+
+def test_exposure_set_failure_is_stage_failure(RE, cam):
+    cam.cam.acquire_time.fail_values = (0.1,)
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam], exposure=0.1))
+    skipped = r["start"]["staged_baseline"]["skipped"]
+    assert skipped["cam"].startswith("stage failed: RuntimeError")
+    assert cam.stage_count == 0
+    assert cam.cam.acquire_time.get() == 1.0
+    assert r["stop"]["exit_status"] == "success"
+
+
+def test_exposure_restore_failure_only_warns(RE, cam, caplog):
+    cam.cam.acquire_time.fail_values = (1.0,)
+    with caplog.at_level(logging.WARNING, logger="nbs_bl.staged_baseline"):
+        (r,) = run(RE, bp.count([det]), StagedBaseline([cam], exposure=0.1))
+    assert r["stop"]["exit_status"] == "success"
+    assert cam.unstage_count == 1
+    assert any("restore" in rec.getMessage() for rec in caplog.records)
+
+
+def test_duplicate_devices_staged_once(RE, cam):
+    sb = StagedBaseline([cam])
+    sb.devices.append(cam)  # e.g. appended again after construction
+    (r,) = run(RE, bp.count([det]), sb)
+    assert cam.stage_count == 1
+    assert r["start"]["staged_baseline"]["devices"] == ["cam"]
+    assert len(r["events"]["staged_baseline"]) == 2
 
 
 def test_run_key_propagated(RE, cam):

@@ -25,46 +25,132 @@ from uuid import uuid4
 
 import bluesky.plan_stubs as bps
 from bluesky.preprocessors import finalize_wrapper, msg_mutator, plan_mutator
-from bluesky.utils import Msg, single_gen
+from bluesky.utils import Msg, RunEngineControlException, single_gen
 from ophyd import Signal
+from ophyd.status import Status
 
 logger = logging.getLogger(__name__)
 
 
-def set_exposure_for_baseline(device, exposure):
+class _Shield:
     """
-    Set the exposure of `device` for a baseline snapshot.
+    Stands in for a device or signal in 'trigger' and 'set' messages.
+
+    The RunEngine aborts the run when a status it tracks fails, even after a
+    wait on that status has timed out. The shield gives the RunEngine its own
+    status, which succeeds once the real one is done (or the call raised), and
+    keeps the real failure in `error`.
+    """
+
+    def __init__(self, obj):
+        self.obj = obj
+        self.name = obj.name
+        self.error = None
+
+    def trigger(self):
+        return self._shield(self.obj.trigger)
+
+    def set(self, value):
+        return self._shield(self.obj.set, value)
+
+    def _shield(self, call, *args):
+        status = Status()
+        try:
+            inner = call(*args)
+        except Exception as exc:
+            self.error = exc
+            status.set_finished()
+            return status
+
+        def finished(inner):
+            if not inner.success:
+                self.error = _status_exception(inner)
+            status.set_finished()
+
+        inner.add_callback(finished)
+        return status
+
+
+def _status_exception(status):
+    try:
+        exc = status.exception()
+    except Exception:
+        exc = None
+    return exc or RuntimeError("status failed")
+
+
+def _shielded_set(signal, value, timeout):
+    """Plan: set `signal` to `value` and wait; raise if it fails or times out."""
+    shield = _Shield(signal)
+    group = f"staged_baseline-{uuid4()}"
+    yield Msg("set", shield, value, group=group)
+    yield from bps.wait(group, timeout=timeout)
+    if shield.error is not None:
+        raise shield.error
+
+
+def _exposure_signal(device):
+    return getattr(getattr(device, "cam", None), "acquire_time", None)
+
+
+def set_exposure_for_baseline(device, exposure, *, timeout=5.0):
+    """
+    Plan: set the exposure of `device` for a baseline snapshot.
 
     Handles devices with a ``cam.acquire_time`` signal (area detectors); other
-    devices are left alone.
+    devices are left alone. On failure the old value is put back (best
+    effort) and the exception is raised.
 
     Returns
     -------
     list of (signal, old_value)
-        What to restore with ``signal.put(old_value)``.
+        What ``restore_exposure`` puts back.
     """
-    signal = getattr(getattr(device, "cam", None), "acquire_time", None)
+    signal = _exposure_signal(device)
     if signal is None:
         return []
-    old = signal.get()
-    signal.put(exposure)
-    return [(signal, old)]
+    saved = [(signal, signal.get())]
+    try:
+        yield from _shielded_set(signal, exposure, timeout)
+    except RunEngineControlException:
+        raise
+    except Exception:
+        yield from restore_exposure(saved, timeout=timeout)
+        raise
+    return saved
 
 
-def _restore_exposure(saved):
+def restore_exposure(saved, *, timeout=5.0):
+    """Plan: put back values saved by ``set_exposure_for_baseline``; never raises."""
     for signal, old in saved:
         try:
-            signal.put(old)
-        except Exception:
-            logger.exception("staged baseline: could not restore %s", signal.name)
+            yield from _shielded_set(signal, old, timeout)
+        except RunEngineControlException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "staged baseline: could not restore %s to %r: %s",
+                signal.name,
+                old,
+                _describe(exc),
+            )
 
 
 def _acquire_time(device):
-    signal = getattr(getattr(device, "cam", None), "acquire_time", None)
+    signal = _exposure_signal(device)
     try:
         return float(signal.get()) if signal is not None else 0.0
     except Exception:
         return 0.0
+
+
+def _unique(devices):
+    """`devices` without repeats (by identity), in order."""
+    unique = []
+    for device in devices:
+        if not any(device is d for d in unique):
+            unique.append(device)
+    return unique
 
 
 def _describe(exc):
@@ -165,7 +251,7 @@ class StagedBaseline:
         return (yield from finalize_wrapper(plan_mutator(plan, mutate), cleanup()))
 
     def _open(self, msg, state, plan_staged, held):
-        for device in list(self.devices):
+        for device in _unique(self.devices):
             if any(device is d for d in plan_staged) or held(device):
                 state.devices.append(device)
                 continue
@@ -174,15 +260,15 @@ class StagedBaseline:
                 continue
             saved = []
             try:
-                saved = set_exposure_for_baseline(device, self.exposure)
+                saved = yield from set_exposure_for_baseline(
+                    device, self.exposure, timeout=self.timeout_margin
+                )
                 yield Msg("stage", device)
+            except RunEngineControlException:
+                raise
             except Exception as exc:
                 state.skipped[device.name] = f"stage failed: {_describe(exc)}"
-                try:
-                    yield Msg("unstage", device)
-                except Exception:
-                    logger.exception("staged baseline: unstage of %s failed", device.name)
-                _restore_exposure(saved)
+                yield from self._unstage(device, saved)
                 continue
             state.staged.append((device, saved))
             state.devices.append(device)
@@ -206,25 +292,22 @@ class StagedBaseline:
 
     def _trigger(self, devices):
         """Trigger each device in its own group; return (ok devices, problems)."""
-        problems = []
         pending = []
         for device in devices:
+            shield = _Shield(device)
             group = f"{self.stream}-{uuid4()}"
-            try:
-                yield Msg("trigger", device, group=group)
-            except Exception as exc:
-                problems.append(f"{device.name}: trigger failed: {_describe(exc)}")
-                continue
-            pending.append((device, group))
-        ok = []
-        for device, group in pending:
+            yield Msg("trigger", shield, group=group)
+            pending.append((device, shield, group))
+        ok, problems = [], []
+        for device, shield, group in pending:
             timeout = _acquire_time(device) + self.timeout_margin
             try:
                 yield from bps.wait(group, timeout=timeout)
             except TimeoutError:
-                problems.append(f"{device.name}: trigger timed out after {timeout:g} s")
-            except Exception as exc:
-                problems.append(f"{device.name}: trigger failed: {_describe(exc)}")
+                problems.append(f"{device.name}: trigger timeout")
+                continue
+            if shield.error is not None:
+                problems.append(f"{device.name}: trigger failed: {_describe(shield.error)}")
             else:
                 ok.append(device)
         return ok, problems
@@ -244,9 +327,13 @@ class StagedBaseline:
             return
         del runs[state.key]
         for device, saved in state.staged:
-            try:
-                yield Msg("unstage", device)
-            except Exception:
-                logger.exception("staged baseline: unstage of %s failed", device.name)
-            finally:
-                _restore_exposure(saved)
+            yield from self._unstage(device, saved)
+
+    def _unstage(self, device, saved):
+        try:
+            yield Msg("unstage", device)
+        except RunEngineControlException:
+            raise
+        except Exception:
+            logger.exception("staged baseline: unstage of %s failed", device.name)
+        yield from restore_exposure(saved, timeout=self.timeout_margin)
