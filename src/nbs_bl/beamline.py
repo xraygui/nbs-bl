@@ -4,6 +4,7 @@ from .status import StatusDict
 from .hw import HardwareGroup, DetectorGroup, loadDevices
 from nbs_core.autoload import instantiateOphyd, _find_deferred_devices
 from .utils import iterfy
+from .staged_baseline import StagedBaseline
 
 import IPython
 
@@ -47,6 +48,7 @@ class BeamlineModel:
         "groups",
         "roles",
         "supplemental_data",
+        "staged_baseline",
         "devices",
         "redis",
         "RE",
@@ -89,6 +91,7 @@ class BeamlineModel:
         self._add_device_to_groups(device_name, device_info)
         self._set_device_roles(device_name, device_info)
         self._add_device_to_baseline(device_name, device_info)
+        self._add_device_to_staged_baseline(device_name, device_info)
 
     def _add_device_to_modes(self, device_name, device_info):
         modes = device_info["config"].get("_modes", [])
@@ -544,6 +547,33 @@ class BeamlineModel:
         if should_add:
             self.add_to_baseline(device_name, False)
 
+    def add_to_staged_baseline(self, device_or_name, only_subdevice=False):
+        if isinstance(device_or_name, str):
+            device = self.get_device(device_or_name, only_subdevice)
+        else:
+            device = device_or_name
+        if device not in self.staged_baseline.devices:
+            self.staged_baseline.devices.append(device)
+
+    def _add_device_to_staged_baseline(self, device_name, device_info):
+        configuration = self.config.get("configuration", {})
+        groups = configuration.get("staged_baseline", [])
+        device_config = device_info.get("config", {})
+        should_add = device_config.get("_staged_baseline", False)
+
+        if not should_add:
+            for group in device_info.get("groups", []):
+                if group in groups:
+                    should_add = device_config.get("_staged_baseline", True)
+                    break
+
+        if should_add:
+            self.add_to_staged_baseline(device_name, False)
+            if "staged_baseline_exposure" in configuration:
+                self.staged_baseline.exposure = float(
+                    configuration["staged_baseline_exposure"]
+                )
+
     def _add_device_to_groups(self, device_key, device_info):
         groups = device_info["groups"]
         # print(f"Adding device {device_key} to groups: {groups}")
@@ -623,6 +653,8 @@ class BeamlineModel:
             device = self.devices.get(newly_deferred, None)
             if device != None and device in self.supplemental_data.baseline:
                 self.supplemental_data.baseline.remove(device)
+            if device != None and device in self.staged_baseline.devices:
+                self.staged_baseline.devices.remove(device)
 
             # Remove from devices registry
             if device != None:
@@ -649,6 +681,7 @@ class BeamlineModel:
         
         self.initialized = False
         self.supplemental_data = SupplementalData()
+        self.staged_baseline = StagedBaseline()
         self.md = {}
         self.RE = None
         self.beam_map = None

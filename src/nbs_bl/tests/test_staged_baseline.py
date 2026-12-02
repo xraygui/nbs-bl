@@ -377,3 +377,46 @@ def test_read_failure_inside_event_bundle_drops_event(RE, cam, caplog):
     (end,) = r["events"]["staged_baseline"]  # the start event was dropped
     assert end["data"]["cam_image"] == 42
     assert any("not recorded" in rec.getMessage() for rec in caplog.records)
+
+
+# --- selection from configuration and RunEngine wiring ---
+
+
+def make_model(configuration):
+    from nbs_bl.beamline import BeamlineModel
+
+    model = BeamlineModel()
+    model.config = {"configuration": configuration}
+    return model
+
+
+def info(groups=(), **config):
+    return {"groups": list(groups), "config": config}
+
+
+def test_selection_by_key_and_group():
+    model = make_model({"staged_baseline": ["cameras"], "staged_baseline_exposure": 0.25})
+    keyed, grouped, vetoed, other = (FakeCam(name=n) for n in "abcd")
+    model.devices["keyed"] = keyed
+    model.devices["grouped"] = grouped
+    model.devices["vetoed"] = vetoed
+    model.devices["other"] = other
+    model._add_device_to_staged_baseline("keyed", info(_staged_baseline=True))
+    model._add_device_to_staged_baseline("grouped", info(["cameras"]))
+    model._add_device_to_staged_baseline(
+        "vetoed", info(["cameras"], _staged_baseline=False)
+    )
+    model._add_device_to_staged_baseline("other", info(["motors"]))
+    assert model.staged_baseline.devices == [keyed, grouped]
+    assert model.staged_baseline.exposure == 0.25
+    model._add_device_to_staged_baseline("keyed", info(_staged_baseline=True))
+    assert model.staged_baseline.devices == [keyed, grouped]
+
+
+def test_setup_run_engine_appends_preprocessor():
+    from nbs_bl.beamline import GLOBAL_BEAMLINE
+    from nbs_bl.run_engine import setup_run_engine
+
+    RE = RunEngine({})
+    setup_run_engine(RE)
+    assert RE.preprocessors[-1] is GLOBAL_BEAMLINE.staged_baseline

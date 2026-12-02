@@ -256,7 +256,7 @@ def _nbs_setup_detectors_with_baseline(func):
         # In order to avoid double staging
         if hasattr(GLOBAL_BEAMLINE, "staged_baseline"):
             staged_baseline_devices = separate_devices(
-                GLOBAL_BEAMLINE.staged_baseline.values()
+                GLOBAL_BEAMLINE.staged_baseline.devices
             )
             devices_to_stage = [
                 dev for dev in staged_baseline_devices if dev not in all_dets
