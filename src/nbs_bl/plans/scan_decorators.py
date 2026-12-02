@@ -183,8 +183,8 @@ def staged_baseline_wrapper(plan, devices, name="staged_baseline"):
     """
     Preprocessor that records a baseline of all `devices` after `open_run`
 
-    The readings are designated for a separate event stream named 'baseline' by
-    default.
+    The readings are designated for a separate event stream named
+    'staged_baseline' by default.
 
     Parameters
     ----------
@@ -194,7 +194,7 @@ def staged_baseline_wrapper(plan, devices, name="staged_baseline"):
         collection of Devices to read
         If None, the plan passes through unchanged.
     name : string, optional
-        name for event stream; by default, 'baseline'
+        name for event stream; by default, 'staged_baseline'
 
     Yields
     ------
