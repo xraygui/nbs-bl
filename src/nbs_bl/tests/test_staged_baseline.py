@@ -44,6 +44,10 @@ class FakeCam(Device):
         self.trigger_modes = []
         self.trigger_exposures = []
         self.stage_error = None
+        self.describe_error = None
+        self.read_fails_from_trigger = None  # read raises once this many triggers ran
+        self.read_count = 0
+        self.read_fail_calls = ()  # read raises on these call numbers (1-based)
         self.is_connected = True
 
     @property
@@ -59,6 +63,20 @@ class FakeCam(Device):
     def unstage(self):
         self.unstage_count += 1
         return super().unstage()
+
+    def describe(self):
+        if self.describe_error is not None:
+            raise self.describe_error
+        return super().describe()
+
+    def read(self):
+        self.read_count += 1
+        if self.read_count in self.read_fail_calls:
+            raise RuntimeError("flaky read")
+        n = self.read_fails_from_trigger
+        if n is not None and self.trigger_count >= n:
+            raise RuntimeError("IOC gone")
+        return super().read()
 
     def trigger(self):
         mode = self.trigger_modes.pop(0) if self.trigger_modes else "ok"
@@ -198,7 +216,10 @@ def test_end_failure_goes_to_end_stream(RE, cam):
     assert r["stop"]["exit_status"] == "success"
     assert len(r["events"]["staged_baseline"]) == 1
     (end,) = r["events"]["staged_baseline_end"]
-    assert "cam" in end["data"]["staged_baseline_status"]
+    assert (
+        end["data"]["staged_baseline_status"]
+        == "cam: trigger failed: RuntimeError: camera fell over"
+    )
     assert "cam_image" not in end["data"]
     assert cam.unstage_count == 1
 
@@ -310,3 +331,49 @@ def test_run_key_propagated(RE, cam):
     (r,) = run(RE, plan, StagedBaseline([cam]))
     assert r["stop"]["exit_status"] == "success"
     assert len(r["events"]["staged_baseline"]) == 2
+
+
+def test_read_failure_at_start_drops_device(RE, cam):
+    cam.read_fails_from_trigger = 1
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam]))
+    assert r["stop"]["exit_status"] == "success"
+    events = r["events"]["staged_baseline"]
+    assert len(events) == 2
+    assert "cam_image" not in events[0]["data"]
+    assert statuses(events)[0] == "cam: read failed: RuntimeError: IOC gone"
+    assert cam.unstage_count == 1
+
+
+def test_describe_failure_at_start_drops_device(RE, cam):
+    cam.describe_error = RuntimeError("no PVs")
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam]))
+    assert r["stop"]["exit_status"] == "success"
+    events = r["events"]["staged_baseline"]
+    assert "cam_image" not in events[0]["data"]
+    assert statuses(events)[0] == "cam: read failed: RuntimeError: no PVs"
+
+
+def test_read_failure_at_end_goes_to_end_stream(RE, cam):
+    other = FakeCam(name="other")
+    cam.read_fails_from_trigger = 2
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam, other]))
+    assert r["stop"]["exit_status"] == "success"
+    (start,) = r["events"]["staged_baseline"]
+    assert start["data"]["cam_image"] == 42
+    (end,) = r["events"]["staged_baseline_end"]
+    assert end["data"]["other_image"] == 42
+    assert "cam_image" not in end["data"]
+    assert end["data"]["staged_baseline_status"] == (
+        "cam: read failed: RuntimeError: IOC gone"
+    )
+    assert cam.unstage_count == other.unstage_count == 1
+
+
+def test_read_failure_inside_event_bundle_drops_event(RE, cam, caplog):
+    cam.read_fail_calls = (2,)  # 1: check read at start; 2: the event's read
+    with caplog.at_level(logging.WARNING, logger="nbs_bl.staged_baseline"):
+        (r,) = run(RE, bp.count([det]), StagedBaseline([cam]))
+    assert r["stop"]["exit_status"] == "success"
+    (end,) = r["events"]["staged_baseline"]  # the start event was dropped
+    assert end["data"]["cam_image"] == 42
+    assert any("not recorded" in rec.getMessage() for rec in caplog.records)

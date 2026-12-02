@@ -25,11 +25,15 @@ from uuid import uuid4
 
 import bluesky.plan_stubs as bps
 from bluesky.preprocessors import finalize_wrapper, msg_mutator, plan_mutator
-from bluesky.utils import Msg, RunEngineControlException, single_gen
+from bluesky.utils import FailedStatus, Msg, RunEngineControlException, single_gen
 from ophyd import Signal
 from ophyd.status import Status
 
 logger = logging.getLogger(__name__)
+
+# Never swallowed: user abort/stop, and failures of statuses that are not
+# ours (our trigger/set statuses are shielded, so they never fail).
+_PASS_THROUGH = (RunEngineControlException, FailedStatus)
 
 
 class _Shield:
@@ -112,7 +116,7 @@ def set_exposure_for_baseline(device, exposure, *, timeout=5.0):
     saved = [(signal, signal.get())]
     try:
         yield from _shielded_set(signal, exposure, timeout)
-    except RunEngineControlException:
+    except _PASS_THROUGH:
         raise
     except Exception:
         yield from restore_exposure(saved, timeout=timeout)
@@ -125,7 +129,7 @@ def restore_exposure(saved, *, timeout=5.0):
     for signal, old in saved:
         try:
             yield from _shielded_set(signal, old, timeout)
-        except RunEngineControlException:
+        except _PASS_THROUGH:
             raise
         except Exception as exc:
             logger.warning(
@@ -264,7 +268,7 @@ class StagedBaseline:
                     device, self.exposure, timeout=self.timeout_margin
                 )
                 yield Msg("stage", device)
-            except RunEngineControlException:
+            except _PASS_THROUGH:
                 raise
             except Exception as exc:
                 state.skipped[device.name] = f"stage failed: {_describe(exc)}"
@@ -279,16 +283,38 @@ class StagedBaseline:
         return (yield msg._replace(kwargs=dict(msg.kwargs, staged_baseline=record)))
 
     def _start_snapshot(self, state):
-        state.ok, problems = yield from self._trigger(state.devices)
+        state.ok, problems = yield from self._snapshot(state.devices)
         yield from self._record(state.ok, problems, self.stream, declare=True)
 
     def _close(self, msg, state):
-        ok, problems = yield from self._trigger(state.ok)
+        ok, problems = yield from self._snapshot(state.ok)
         if len(ok) == len(state.ok):
             yield from self._record(ok, problems, self.stream, declare=False)
         else:
             yield from self._record(ok, problems, self.stream + "_end", declare=True)
         return (yield msg)
+
+    def _snapshot(self, devices):
+        """
+        Trigger, then check that describe and read work; return (ok, problems).
+
+        The check reads outside an event bundle (the RunEngine then neither
+        records the reading nor collects asset documents), so a device that
+        cannot be read is dropped before the stream's object set is chosen.
+        """
+        triggered, problems = yield from self._trigger(devices)
+        ok = []
+        for device in triggered:
+            try:
+                device.describe()
+                yield from bps.read(device)
+            except _PASS_THROUGH:
+                raise
+            except Exception as exc:
+                problems.append(f"{device.name}: read failed: {_describe(exc)}")
+            else:
+                ok.append(device)
+        return ok, problems
 
     def _trigger(self, devices):
         """Trigger each device in its own group; return (ok devices, problems)."""
@@ -317,9 +343,24 @@ class StagedBaseline:
         if declare:
             yield from bps.declare_stream(*devices, self.status, name=stream)
         yield from bps.create(name=stream)
-        for device in [*devices, self.status]:
-            yield from bps.read(device)
-        yield from bps.save()
+        try:
+            for device in [*devices, self.status]:
+                yield from bps.read(device)
+            yield from bps.save()
+        except _PASS_THROUGH:
+            raise
+        except Exception as exc:
+            # A device failed between the check and this read: losing the
+            # event is better than stopping the run.
+            logger.warning(
+                "staged baseline: %s event not recorded: %s", stream, _describe(exc)
+            )
+            try:
+                yield from bps.drop()
+            except _PASS_THROUGH:
+                raise
+            except Exception:
+                pass  # save already closed the bundle
 
     def _release(self, state, runs):
         """Unstage what this run staged and restore exposures (once)."""
@@ -332,7 +373,7 @@ class StagedBaseline:
     def _unstage(self, device, saved):
         try:
             yield Msg("unstage", device)
-        except RunEngineControlException:
+        except _PASS_THROUGH:
             raise
         except Exception:
             logger.exception("staged baseline: unstage of %s failed", device.name)
