@@ -161,6 +161,10 @@ def _describe(exc):
     return f"{type(exc).__name__}: {exc}"
 
 
+def _warn_skipped(name, reason, what="skipped"):
+    logger.warning("staged baseline: %s %s: %s", name, what, reason)
+
+
 class _RunState:
     def __init__(self, key):
         self.key = key
@@ -261,6 +265,7 @@ class StagedBaseline:
                 continue
             if not getattr(device, "connected", True):
                 state.skipped[device.name] = "disconnected"
+                _warn_skipped(device.name, "disconnected")
                 continue
             saved = []
             try:
@@ -272,6 +277,7 @@ class StagedBaseline:
                 raise
             except Exception as exc:
                 state.skipped[device.name] = f"stage failed: {_describe(exc)}"
+                _warn_skipped(device.name, state.skipped[device.name])
                 yield from self._unstage(device, saved)
                 continue
             state.staged.append((device, saved))
@@ -307,11 +313,15 @@ class StagedBaseline:
         for device in triggered:
             try:
                 device.describe()
+                # declare_stream also asks for the configuration
+                device.describe_configuration()
+                device.read_configuration()
                 yield from bps.read(device)
             except _PASS_THROUGH:
                 raise
             except Exception as exc:
                 problems.append(f"{device.name}: read failed: {_describe(exc)}")
+                _warn_skipped(device.name, f"read failed: {_describe(exc)}", "dropped")
             else:
                 ok.append(device)
         return ok, problems
@@ -331,9 +341,12 @@ class StagedBaseline:
                 yield from bps.wait(group, timeout=timeout)
             except TimeoutError:
                 problems.append(f"{device.name}: trigger timeout")
+                _warn_skipped(device.name, "trigger timeout", "dropped")
                 continue
             if shield.error is not None:
-                problems.append(f"{device.name}: trigger failed: {_describe(shield.error)}")
+                reason = f"trigger failed: {_describe(shield.error)}"
+                problems.append(f"{device.name}: {reason}")
+                _warn_skipped(device.name, reason, "dropped")
             else:
                 ok.append(device)
         return ok, problems

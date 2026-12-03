@@ -49,6 +49,9 @@ class FakeCam(Device):
         self.read_count = 0
         self.read_fail_calls = ()  # read raises on these call numbers (1-based)
         self.is_connected = True
+        # configuration reads raise once this many triggers ran
+        self.config_fails_from_trigger = None
+        self.config_error = RuntimeError("config PV timeout")
 
     @property
     def connected(self):
@@ -68,6 +71,19 @@ class FakeCam(Device):
         if self.describe_error is not None:
             raise self.describe_error
         return super().describe()
+
+    def _check_config(self):
+        n = self.config_fails_from_trigger
+        if n is not None and self.trigger_count >= n:
+            raise self.config_error
+
+    def describe_configuration(self):
+        self._check_config()
+        return super().describe_configuration()
+
+    def read_configuration(self):
+        self._check_config()
+        return super().read_configuration()
 
     def read(self):
         self.read_count += 1
@@ -367,6 +383,42 @@ def test_read_failure_at_end_goes_to_end_stream(RE, cam):
         "cam: read failed: RuntimeError: IOC gone"
     )
     assert cam.unstage_count == other.unstage_count == 1
+
+
+def test_config_failure_at_start_drops_device(RE, cam):
+    cam.config_fails_from_trigger = 1
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam]))
+    assert r["stop"]["exit_status"] == "success"
+    events = r["events"]["staged_baseline"]
+    assert "cam_image" not in events[0]["data"]
+    assert statuses(events)[0] == "cam: read failed: RuntimeError: config PV timeout"
+    assert cam.unstage_count == 1
+
+
+def test_config_failure_at_end_goes_to_end_stream(RE, cam):
+    other = FakeCam(name="other")
+    cam.config_fails_from_trigger = 2
+    (r,) = run(RE, bp.count([det]), StagedBaseline([cam, other]))
+    assert r["stop"]["exit_status"] == "success"
+    (start,) = r["events"]["staged_baseline"]
+    assert start["data"]["cam_image"] == 42
+    (end,) = r["events"]["staged_baseline_end"]
+    assert "cam_image" not in end["data"]
+    assert end["data"]["staged_baseline_status"] == (
+        "cam: read failed: RuntimeError: config PV timeout"
+    )
+    assert cam.unstage_count == other.unstage_count == 1
+
+
+def test_skip_and_drop_log_warnings(RE, cam, caplog):
+    other = FakeCam(name="other")
+    cam.is_connected = False
+    other.read_fails_from_trigger = 1
+    with caplog.at_level(logging.WARNING, logger="nbs_bl.staged_baseline"):
+        run(RE, bp.count([det]), StagedBaseline([cam, other]))
+    text = caplog.text
+    assert "cam" in text and "disconnected" in text
+    assert "other" in text and "read failed" in text
 
 
 def test_read_failure_inside_event_bundle_drops_event(RE, cam, caplog):
