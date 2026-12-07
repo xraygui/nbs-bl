@@ -5,6 +5,7 @@ from .beamline import GLOBAL_BEAMLINE, BeamlineModel
 from .queueserver import request_update, get_status, GLOBAL_USER_STATUS
 from .run_engine import create_run_engine
 from .hw import loadDevices
+from .utils import iterfy
 from abc import ABC, abstractmethod
 from os.path import join, exists
 from .publishers import publish_to_tiled, publish_to_kafka, publish_to_zmq
@@ -408,7 +409,140 @@ class SetupSpecialDevicesStep(InitializationStep):
 
     def execute(self, beamline: BeamlineModel, context: dict) -> dict:
         beamline.handle_special_devices(namespace=context.get("namespace"))
+        manipulator = beamline.primary_sampleholder
+        if manipulator is not None and hasattr(manipulator, "set_rotation_center"):
+            from nbs_bl.manipulator_calibration import restore_manipulator_calibration
 
+            try:
+                if restore_manipulator_calibration(manipulator):
+                    self.print_substep("Restored the saved manipulator calibration")
+            except Exception as e:
+                print(f"Error restoring the manipulator calibration: {e}")
+
+        return context
+
+
+class SetupDetectorSetsStep(InitializationStep):
+    """Define the ``[detector_sets]`` of beamline.toml and activate ``default``"""
+
+    @property
+    def name(self) -> str:
+        return "Setup Detector Sets"
+
+    @property
+    def depends_on(self) -> list[type]:
+        return [LoadDevicesStep]
+
+    def execute(self, beamline: BeamlineModel, context: dict) -> dict:
+        setup_detector_sets(beamline, self.print_substep)
+        return context
+
+
+def setup_detector_sets(beamline, report=print):
+    """
+    Define each ``[detector_sets.NAME]`` table (``primary``, ``normalization``,
+    ``reference``, ``auxiliary``, ``inactive``) and activate the ``default`` set,
+    so every scan's ``plot_hints`` record which detector has which role.
+
+    A detector that is not loaded is left out of its set with a warning.
+    """
+    detectors = getattr(beamline, "detectors", None)
+    sets = (getattr(beamline, "config", None) or {}).get("detector_sets") or {}
+    if detectors is None or not sets:
+        return
+    for set_name, table in sets.items():
+        roles = {}
+        for role, keys in table.items():
+            present = []
+            for key in iterfy(keys):
+                if not key:
+                    continue
+                if key in detectors.devices:
+                    present.append(key)
+                else:
+                    report(f"Detector set {set_name}: {key} ({role}) is not a loaded detector; left out")
+            roles[role] = present
+        try:
+            detectors.add_set(set_name, **roles)
+        except ValueError as e:
+            report(f"Detector set {set_name}: {e}")
+    if "default" in detectors.detector_sets:
+        detectors.activate_set("default")
+        named = {k: r for k, r in detectors.roles.items()}
+        report(f"Activated detector set default: {named or 'no roles'}")
+
+
+class SetupBeamMapStep(InitializationStep):
+    """Record the beam map endstation, publish BEAM_MAP and add beam helpers"""
+
+    @property
+    def name(self) -> str:
+        return "Setup Beam Map"
+
+    @property
+    def depends_on(self) -> list[type]:
+        return [LoadDevicesStep]
+
+    def execute(self, beamline: BeamlineModel, context: dict) -> dict:
+        bmap = getattr(beamline, "beam_map", None)
+        if bmap is None:
+            return context
+        self.print_substep(
+            f"Beam map {bmap.name}: {len(bmap.nodes)} nodes, endstation {bmap.endstation}"
+        )
+        device_config = (getattr(beamline, "config", None) or {}).get("devices", {})
+        bmap.attach_devices(device_config)
+        n_devices = sum(len(node.devices) for node in bmap.nodes.values())
+        n_nodes = sum(1 for node in bmap.nodes.values() if node.devices)
+        self.print_substep(f"{n_devices} devices on {n_nodes} nodes")
+        md = getattr(beamline, "md", None)
+        if md is not None and bmap.endstation is not None:
+            md["endstation"] = bmap.endstation
+        try:
+            bmap.publish(
+                GLOBAL_USER_STATUS.request_status_dict("BEAM_MAP", use_redis=True)
+            )
+        except Exception as e:
+            print(f"  Beam map not published to Redis: {e}")
+        namespace = context.get("namespace")
+        if namespace is not None:
+            from .beam_map import beam_expected, beam_status, devices_at, node_of, why_no_beam
+
+            namespace.update(
+                beam_expected=beam_expected,
+                why_no_beam=why_no_beam,
+                beam_status=beam_status,
+                devices_at=devices_at,
+                node_of=node_of,
+            )
+        return context
+
+
+class SetupDeviceInfoStep(InitializationStep):
+    """Publish static device descriptions to DEVICE_INFO and add device_info"""
+
+    @property
+    def name(self) -> str:
+        return "Setup Device Info"
+
+    @property
+    def depends_on(self) -> list[type]:
+        return [LoadDevicesStep]
+
+    def execute(self, beamline: BeamlineModel, context: dict) -> dict:
+        from .device_info import device_info
+
+        info = device_info(beamline=beamline)
+        self.print_substep(f"Describing {len(info)} devices")
+        try:
+            published = GLOBAL_USER_STATUS.request_status_dict("DEVICE_INFO", use_redis=True)
+            published.clear()
+            published.update(info)
+        except Exception as e:
+            print(f"  Device info not published to Redis: {e}")
+        namespace = context.get("namespace")
+        if namespace is not None:
+            namespace["device_info"] = device_info
         return context
 
 
@@ -536,6 +670,9 @@ class BeamlineInitializer:
             InitializeRunEngineStep(),
             LoadDevicesStep(),
             SetupSpecialDevicesStep(),
+            SetupDetectorSetsStep(),
+            SetupBeamMapStep(),
+            SetupDeviceInfoStep(),
             UserStartupHook(),
             LoadPlansStep(),
             InitializeGlobalNamespaceStep(),

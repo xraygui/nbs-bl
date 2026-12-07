@@ -36,7 +36,20 @@ def wrap_scantype(scantype):
     return decorator
 
 
+_warned_unconfigured = False
+
+
 def _beamline_setup(func):
+    global _warned_unconfigured
+    if not GLOBAL_BEAMLINE.config and not _warned_unconfigured:
+        import warnings
+
+        _warned_unconfigured = True
+        warnings.warn(
+            "Scans were decorated before the beamline config was loaded, so has_motorized_samples "
+            "and has_slits are ignored (samples will not move). Run load_and_configure_everything() "
+            "before importing nbs_bl.plans."
+        )
     blconf = GLOBAL_BEAMLINE.config.get("configuration", {})
     if blconf.get("has_slits", False):
         func = _slit_setup(func)
@@ -170,8 +183,8 @@ def staged_baseline_wrapper(plan, devices, name="staged_baseline"):
     """
     Preprocessor that records a baseline of all `devices` after `open_run`
 
-    The readings are designated for a separate event stream named 'baseline' by
-    default.
+    The readings are designated for a separate event stream named
+    'staged_baseline' by default.
 
     Parameters
     ----------
@@ -181,7 +194,7 @@ def staged_baseline_wrapper(plan, devices, name="staged_baseline"):
         collection of Devices to read
         If None, the plan passes through unchanged.
     name : string, optional
-        name for event stream; by default, 'baseline'
+        name for event stream; by default, 'staged_baseline'
 
     Yields
     ------
@@ -243,7 +256,7 @@ def _nbs_setup_detectors_with_baseline(func):
         # In order to avoid double staging
         if hasattr(GLOBAL_BEAMLINE, "staged_baseline"):
             staged_baseline_devices = separate_devices(
-                GLOBAL_BEAMLINE.staged_baseline.values()
+                GLOBAL_BEAMLINE.staged_baseline.devices
             )
             devices_to_stage = [
                 dev for dev in staged_baseline_devices if dev not in all_dets
